@@ -13,10 +13,14 @@ use Psr\Http\Server\MiddlewareInterface;
 use Psr\Http\Server\RequestHandlerInterface;
 
 /**
- * Turns the 429 thrown by RateLimitMiddleware into a flash message and a redirect.
+ * Turns the 429 thrown by RateLimitMiddleware into a response the chat can show.
  *
- * The chat form is a plain (non-AJAX) POST, so an error page would break the chat.
- * The user is sent back to the conversation with the technical details in the flash.
+ * Part I form (`/conversations/message`): a plain (non-AJAX) POST, so an error page would
+ * break the chat. The user is sent back to the conversation with the technical details in
+ * the flash.
+ *
+ * Part II streaming route (`/conversations/stream`): a fetch() request, so the answer is a
+ * 429 JSON body `{"message": "..."}` with `Retry-After`.
  */
 class RateLimitFlashMiddleware implements MiddlewareInterface
 {
@@ -31,7 +35,7 @@ class RateLimitFlashMiddleware implements MiddlewareInterface
     }
 
     /**
-     * Catch the rate limit exception and redirect back with a flash message.
+     * Catch the rate limit exception: 429 JSON for the stream route, flash + redirect otherwise.
      *
      * @param \Psr\Http\Message\ServerRequestInterface $request The request.
      * @param \Psr\Http\Server\RequestHandlerInterface $handler The request handler.
@@ -47,13 +51,25 @@ class RateLimitFlashMiddleware implements MiddlewareInterface
             }
 
             $retryAfter = (string)($exception->getHeaders()['Retry-After'] ?? $this->window);
-            $request->getFlash()->error(__(
+            $message = __(
                 'Too many messages (HTTP {0}): limit {1} per {2} s. Try again in {3} s.',
                 $exception->getCode(),
                 $this->limit,
                 $this->window,
                 $retryAfter,
-            ));
+            );
+
+            // Streaming route (Part II): the request is a fetch(), so answer with a 429 JSON body
+            // that chat.js shows in the bubble. A redirect would be followed silently by fetch().
+            if ($request->getParam('action') === 'stream') {
+                return (new Response())
+                    ->withStatus(429)
+                    ->withHeader('Retry-After', $retryAfter)
+                    ->withType('application/json')
+                    ->withStringBody((string)json_encode(['message' => $message]));
+            }
+
+            $request->getFlash()->error($message);
 
             $conversationId = filter_var($request->getData('conversation_id'), FILTER_VALIDATE_INT);
             $url = $conversationId !== false

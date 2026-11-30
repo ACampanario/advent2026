@@ -47,3 +47,58 @@
     font-size: 0.75rem;
     white-space: pre-wrap;
 }
+
+/* Part II — streaming bubble. */
+
+/* Streamed text is plain text: keep its line breaks until the server HTML replaces it. */
+.chat-streaming,
+.chat-user-text,
+.chat-thinking-text {
+    white-space: pre-wrap;
+}
+
+/* Blinking cursor at the end of the text while the answer streams. */
+.chat-streaming::after {
+    content: "▍";
+    margin-left: 1px;
+    animation: chat-cursor-blink 1s steps(1) infinite;
+}
+
+@keyframes chat-cursor-blink {
+    50% {
+        opacity: 0;
+    }
+}
+
+/* Collapsible summarized thinking. */
+.chat-thinking summary {
+    cursor: pointer;
+}
+
+.chat-thinking-text {
+    max-height: 12rem;
+    overflow-y: auto;
+    padding-left: 0.75rem;
+    border-left: 2px solid var(--bs-border-color);
+    font-style: italic;
+}
+
+/* Tool activity list. */
+.chat-tool {
+    margin-bottom: 0.25rem;
+}
+
+.chat-tool-running {
+    color: var(--bs-secondary-color);
+}
+
+/* "Stopped" note on an aborted answer (live and after a reload). */
+.chat-stopped {
+    color: var(--bs-secondary-color);
+    font-style: italic;
+}
+
+.chat-stopped::before {
+    content: "■ ";
+    color: var(--bs-danger);
+}

@@ -2,9 +2,25 @@
 
 ## 1. What this is
 
-A small CakePHP 5 application where a logged-in sales user chats with Claude about shop data: customers, orders, products and sales. Claude answers by calling a set of read-only **tools**. Each tool is a thin wrapper around a Table finder, and every finder goes through the user's Authorization scope. The model never sees data the user is not allowed to see. This repository is the companion code of the article *AI Agents in CakePHP 5, Part I: Tool Calling* ([LINK: article]).
+A small CakePHP 5 application where a logged-in sales user chats with Claude about shop data: customers, orders, products and sales. Claude answers by calling a set of read-only **tools**. Each tool is a thin wrapper around a Table finder, and every finder goes through the user's Authorization scope. The model never sees data the user is not allowed to see.
 
-## 2. Requirements
+This repository is the companion code of a series of articles:
+
+- [*Build a Secure AI Shop Assistant with CakePHP 5*](https://www.cakedc.com/articles/build-a-secure-ai-shop-assistant-with-cakephp-5): the agent loop, the tools and the authorization boundary.
+- *AI Agents in CakePHP 5, Part II: Streaming with Server-Sent Events* ([LINK: article part II]): the same agent, with the answer streamed to the browser while it is written.
+
+This README covers what both parts share: installation, configuration, demo users and the overall architecture. Each part has its own document.
+
+## 2. Parts
+
+| Part | Branch | Document | What it adds |
+|---|---|---|---|
+| I. Tool calling | `part-1-tool-calling` | [docs/part-1.md](docs/part-1.md) | Manual agent loop, read-only tools, authorization scope, prompt caching, Details panel. |
+| II. Streaming (SSE) | `part-2-streaming-sse` | [docs/part-2.md](docs/part-2.md) | `POST /conversations/stream`: live thinking, tool activity and text, Stop button. Part I still works. |
+
+Part II is built on top of Part I, so its branch contains both.
+
+## 3. Requirements
 
 You can run the project in two ways. Both need an Anthropic API key ([console.anthropic.com](https://console.anthropic.com/)).
 
@@ -19,12 +35,12 @@ You can run the project in two ways. Both need an Anthropic API key ([console.an
 - [Composer](https://getcomposer.org/) 2.
 - PostgreSQL (tested with 18) and an empty database for the app.
 
-## 3. Installation
+## 4. Installation
 
 ```bash
 git clone git@github.com:ACampanario/advent2026.git
 cd advent2026
-git checkout part-1-tool-calling
+git checkout part-2-streaming-sse   # or part-1-tool-calling for Part I only
 ```
 
 ### Option A: with DDEV
@@ -84,7 +100,7 @@ Open <http://localhost:8765> and pick a profile.
 
 > With cakephp/migrations 5.2 seeds have their own command: `bin/cake seeds run`. The older `bin/cake migrations seed` no longer exists.
 
-## 4. Configuration
+## 5. Configuration
 
 All settings live in `config/.env`. They are read once in `config/app.php` (keys `Anthropic` and `Agent`) and used only in the service factories of `Application::services()`.
 
@@ -93,7 +109,7 @@ All settings live in `config/.env`. They are read once in `config/app.php` (keys
 | `ANTHROPIC_API_KEY` | (empty) | Your Anthropic API key. Required. |
 | `ANTHROPIC_MODEL` | `claude-haiku-5-5` | Model used by the agent. |
 | `ANTHROPIC_EFFORT` | `low` | Effort level sent to the API (`low`, `medium`, `high`). |
-| `ANTHROPIC_MAX_TOKENS` | `4096` | Max output tokens per model call. |
+| `ANTHROPIC_MAX_TOKENS` | `8192` | Max output tokens per model call (Part I used `4096`; streaming allows longer answers). |
 | `AGENT_MAX_ITERATIONS` | `8` | Max model calls per user message. When reached, the UI shows a notice. |
 | `AGENT_MAX_ROWS` | `20` | Max rows a tool returns (the result says `truncated` and `total`). |
 | `ANTHROPIC_PRICE_INPUT` | `0.10` | USD per million input tokens. |
@@ -115,7 +131,7 @@ Do not set `APP_NAME` there: when `APP_NAME` already exists, `config/bootstrap.p
 
 **Pricing note.** The cost shown in the UI is an estimate computed from the `ANTHROPIC_PRICE_*` values, using the standard rate card for requests up to 100K input tokens. Check the current prices on the Anthropic pricing page.
 
-## 5. Demo users
+## 6. Demo users
 
 | Profile | Role | Sees |
 |---|---|---|
@@ -125,39 +141,29 @@ Do not set `APP_NAME` there: when `APP_NAME` already exists, `config/bootstrap.p
 
 The login page is a **profile selector without passwords**. This is a shortcut for the demo only: never use it in a real application.
 
-## 6. How it works
+## 7. Architecture overview
 
 ```
-Browser ──POST message──▶ ConversationsController::message()
-                               │
-                               ▼
-                         AgentService::run(conversation, userText, identity, listener)
-                               │  loop (max N iterations)
-                               ├──▶ ClaudeGateway::createMessage(params)  ──▶  Anthropic API
-                               │◀── assistant content blocks
-                               ├──▶ ToolRegistry::execute(name, input, identity)
-                               │        └──▶ Tool → Table finder → applyScope()
-                               ├──▶ ConversationsTable / MessagesTable / ToolCallsTable (persist)
-                               └──▶ AgentEventListener (no-op in Part I; SSE in Part II)
+Browser ──POST──▶ ConversationsController::message()   (Part I, form POST + redirect)
+        ──POST──▶ ConversationsController::stream()    (Part II, Server-Sent Events)
+                       │
+                       ▼
+                 AgentService::run(conversation, userText, identity, listener, stream)
+                       ├──▶ ClaudeGateway::createMessage() / streamMessage() ──▶ Anthropic API
+                       ├──▶ ToolRegistry::execute(name, input, identity)
+                       │        └──▶ Tool → Table finder → $identity->applyScope('index', $query)
+                       ├──▶ ConversationsTable / MessagesTable / ToolCallsTable (persist)
+                       └──▶ AgentEventListener (no-op in Part I, SSE in Part II)
 ```
 
-The agent loop is written by hand (not the SDK tool runner): while the model stops with `tool_use`, the tools run and all their results go back in one message. All AI code lives in `src/Service/Ai`.
+Both endpoints run the same agent loop. All AI code lives in `src/Service/Ai`. Two rules hold in both parts:
 
-**Tools**
+- **The security boundary is the authorization scope, not the prompt.** Tools are read-only and each one applies the user's scope through the Authorization Policies. A record outside the scope looks exactly like a record that does not exist.
+- **The history is append-only.** `messages.content` stores the exact API content blocks (thinking blocks with their signature), so a conversation can be continued from either endpoint.
 
-| Tool | Input | Finder |
-|---|---|---|
-| `find_customers` | `search?`, `country?` | `CustomersTable::findForAgent()` |
-| `get_customer` | `customer_id` | `CustomersTable::findForAgent()` |
-| `find_orders` | `customer_id?`, `status?`, `date_from?`, `date_to?` | `OrdersTable::findForAgent()` |
-| `get_order` | `order_id?` or `reference?` | `OrdersTable::findForAgent()` |
-| `sales_summary` | `date_from`, `date_to`, `group_by` (`month`, `customer`, `product`, `category`) | `OrdersTable::findSalesSummary()` |
+The details of each part are in [docs/part-1.md](docs/part-1.md) and [docs/part-2.md](docs/part-2.md).
 
-**Where authorization happens.** Not in the prompt. Each tool builds its query from a finder and applies the user's scope with `$identity->applyScope('index', $query)`, which runs `CustomersTablePolicy::scopeIndex()` or `OrdersTablePolicy::scopeIndex()`. A record outside the scope returns `{"found": false}`, exactly like a record that does not exist. Conversations are protected by `ConversationPolicy` and `ConversationsTablePolicy`.
-
-**Details panel.** Under each answer, the "Details" link shows every model call (stop reason, tokens, cache, cost) and every tool call (input JSON and the result sent to the model).
-
-## 7. Quality
+## 8. Quality
 
 ```bash
 ddev composer cs-check   # CakePHP coding standard
@@ -167,7 +173,7 @@ ddev composer stan       # PHPStan level 6 on src/
 
 Without DDEV, drop the `ddev` prefix: `composer cs-check`, `composer cs-fix`, `composer stan`.
 
-## 8. Resetting data
+## 9. Resetting data
 
 Seed state is stored in the `cake_seeds` table, which a rollback does not touch, so reset it as well:
 
@@ -180,23 +186,14 @@ ddev exec bin/cake seeds run -q
 
 Without DDEV, run the same `bin/cake` commands without `ddev exec`.
 
-## 9. Branches
-
-- `part-1-tool-calling`: this article (tool calling).
-- `part-2-streaming-sse`: the follow-up (streaming the answer with Server-Sent Events).
+The demo orders are dated over the 12 months before the day you run the seeds, and the dates do not move afterwards. Questions such as "my orders from the last 30 days" find fewer orders as time passes; reset the data to bring them back.
 
 ## 10. Security notes
 
 - Tools are read-only. Each one calls a single Table finder.
 - Data access is limited by Authorization Policies applied inside each tool, not by the system prompt.
-- The model's Markdown is rendered on the server with `league/commonmark` (`html_input: strip`, `allow_unsafe_links: false`). Everything else in the views is escaped with `h()`.
-- Chat messages are rate limited: 10 per minute per user, on `POST /conversations/message`.
+- The model's Markdown is rendered on the server with `league/commonmark` (`html_input: strip`, `allow_unsafe_links: false`). Everything else in the views is escaped with `h()`. While streaming, the browser shows the text as plain text only.
+- Chat messages are rate limited: 10 per minute per user, shared by `POST /conversations/message` and `POST /conversations/stream`.
 - Never commit `config/.env`: it contains your API key.
 - The password-less profile selector is for the demo only.
 - One order of `sales2` contains a note with a **deliberate prompt-injection attempt**. It is test data for the demo: do not remove it.
-
-## 11. Known limitations
-
-- **No HTTP timeout towards the API.** The SDK's `timeout` option is advisory and the default Guzzle transport has no timeout. If the API hangs, the request waits until nginx returns a 504 after 10 minutes. A fix is to pass a Guzzle `transporter` with a `timeout` in the `ClaudeGateway` factory.
-- **The rate limit is not strict.** It uses the core default `sliding_window` strategy of `RateLimitMiddleware`, which lets more requests through later in each window. Use `RateLimitMiddleware::STRATEGY_FIXED_WINDOW` for a strict 10 per minute.
-- **The rate limit answers with a redirect.** The chat form is a plain POST, so a blocked request is redirected back with a flash message ("Too many messages (HTTP 429) ..."). The browser does not receive a 429 status.

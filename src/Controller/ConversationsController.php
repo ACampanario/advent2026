@@ -4,9 +4,15 @@ declare(strict_types=1);
 namespace App\Controller;
 
 use App\Service\Ai\AgentService;
+use App\Service\Ai\MarkdownRenderer;
 use App\Service\Ai\NullAgentEventListener;
+use App\Service\Ai\Streaming\SseAgentEventListener;
+use App\Service\Ai\Streaming\SseEmitter;
 use App\Service\Ai\TranscriptBuilder;
+use Cake\Http\CallbackStream;
 use Cake\Http\Response;
+use Cake\Log\Log;
+use Throwable;
 
 /**
  * Chat with the shop assistant.
@@ -97,6 +103,79 @@ class ConversationsController extends AppController
         }
 
         return $this->redirect(['action' => 'view', $conversation->id]);
+    }
+
+    /**
+     * Sends a message and streams the agent run as Server-Sent Events (Part II).
+     *
+     * Body JSON: `{"conversation_id": int|null, "message": string}`; CSRF token in `X-CSRF-Token`.
+     * Same Policy checks as message(). Validation errors are a 400 JSON response, sent before
+     * the stream starts; once streaming, every failure becomes an `error` event.
+     *
+     * @param \App\Service\Ai\AgentService $agent Agent loop.
+     * @param \App\Service\Ai\MarkdownRenderer $markdown Renders the final answer for the `done` event.
+     * @return \Cake\Http\Response
+     */
+    public function stream(AgentService $agent, MarkdownRenderer $markdown): Response
+    {
+        $this->request->allowMethod(['post']);
+
+        /** @var \Authorization\IdentityInterface $identity */
+        $identity = $this->request->getAttribute('identity');
+        $text = trim((string)$this->request->getData('message'));
+        $conversationId = filter_var($this->request->getData('conversation_id'), FILTER_VALIDATE_INT);
+
+        if ($conversationId !== false) {
+            $conversation = $this->Conversations->get($conversationId);
+            $this->Authorization->authorize($conversation, 'continue');
+        } else {
+            $this->Authorization->authorize($this->Conversations, 'add');
+            $conversation = null;
+        }
+
+        if ($text === '' || mb_strlen($text) > self::MAX_MESSAGE_LENGTH) {
+            return $this->response
+                ->withStatus(400)
+                ->withType('application/json')
+                ->withStringBody((string)json_encode([
+                    'message' => __('The message must be between 1 and {0} characters.', self::MAX_MESSAGE_LENGTH),
+                ]));
+        }
+
+        /** @see \App\Model\Table\ConversationsTable::startFor() */
+        $conversation ??= $this->Conversations->startFor((int)$identity['id'], $text);
+
+        // Everything needed from the session was read above: release the session lock, or every
+        // other request of this user would wait until the stream ends.
+        $this->request->getSession()->close();
+        set_time_limit(120);
+        // Survive a disconnect long enough to stop cleanly; the emitter checks connection_aborted().
+        ignore_user_abort(true);
+
+        $emitter = new SseEmitter();
+        $listener = new SseAgentEventListener($emitter, $markdown);
+
+        // Runs when the response body is emitted, after the headers are sent.
+        $run = function () use ($agent, $conversation, $text, $identity, $emitter, $listener): void {
+            /** @see \App\Service\Ai\Streaming\SseEmitter::open() */
+            $emitter->open();
+            try {
+                /** @see \App\Service\Ai\AgentService::run() */
+                $agent->run($conversation, $text, $identity, $listener, true);
+            } catch (Throwable $e) {
+                // Headers are already sent: never throw out of the callback.
+                // Demo for developers: the technical detail is shown (exception class and message).
+                $message = sprintf('%s: %s', $e::class, $e->getMessage());
+                Log::error(sprintf('Conversation %d stream: %s', $conversation->id, $message));
+                $listener->onError($message);
+            }
+        };
+
+        return $this->response
+            ->withType('text/event-stream')
+            ->withHeader('Cache-Control', 'no-cache')
+            ->withHeader('X-Accel-Buffering', 'no')
+            ->withBody(new CallbackStream($run));
     }
 
     /**

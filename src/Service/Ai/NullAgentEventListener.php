@@ -11,6 +11,13 @@ class NullAgentEventListener implements AgentEventListenerInterface
     /**
      * @inheritDoc
      */
+    public function onConversation(int $id, string $title): void
+    {
+    }
+
+    /**
+     * @inheritDoc
+     */
     public function onThinking(string $text): void
     {
     }
@@ -32,7 +39,7 @@ class NullAgentEventListener implements AgentEventListenerInterface
     /**
      * @inheritDoc
      */
-    public function onToolEnd(string $name, int $rows, bool $isError): void
+    public function onToolEnd(string $name, int $rows, bool $truncated, bool $isError): void
     {
     }
 
@@ -48,5 +55,15 @@ class NullAgentEventListener implements AgentEventListenerInterface
      */
     public function onError(string $message): void
     {
+    }
+
+    /**
+     * A plain request never stops early.
+     *
+     * @return bool
+     */
+    public function shouldStop(): bool
+    {
+        return false;
     }
 }

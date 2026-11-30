@@ -18,6 +18,10 @@ $detailsId = 'details-' . $index;
             <div class="chat-answer"><?= $exchange['answerHtml'] /* sanitized by MarkdownRenderer */ ?></div>
         <?php endif; ?>
 
+        <?php if ($exchange['stopped']) : ?>
+            <div class="chat-stopped small mb-2"><?= __('Stopped') ?></div>
+        <?php endif; ?>
+
         <?php if ($exchange['notice'] !== null) : ?>
             <div class="alert alert-warning py-1 px-2 small mb-2"><?= h($exchange['notice']) ?></div>
         <?php endif; ?>

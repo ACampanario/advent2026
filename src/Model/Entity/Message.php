@@ -19,6 +19,7 @@ use Cake\ORM\Entity;
  * @property int $cache_creation_input_tokens
  * @property int $cache_read_input_tokens
  * @property string $cost_usd
+ * @property bool $stopped
  * @property \Cake\I18n\DateTime $created
  *
  * @property \App\Model\Entity\Conversation $conversation

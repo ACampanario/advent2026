@@ -167,6 +167,20 @@ class MessagesTable extends Table
     }
 
     /**
+     * Marks a user turn as stopped: its streamed answer was aborted by the user.
+     *
+     * UI-only flag; it does not change the stored content blocks, so the history
+     * stays append-only and the flag is never sent to the Messages API.
+     *
+     * @param int $messageId User turn id.
+     * @return void
+     */
+    public function markStopped(int $messageId): void
+    {
+        $this->updateAll(['stopped' => true], ['id' => $messageId, 'role' => 'user']);
+    }
+
+    /**
      * Messages of a conversation with their tool calls, oldest first (chat view).
      *
      * @param \Cake\ORM\Query\SelectQuery<\App\Model\Entity\Message> $query Query to modify.
