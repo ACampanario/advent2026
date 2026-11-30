@@ -6,6 +6,9 @@ namespace App\Service\Ai;
 use Anthropic\Core\Exceptions\AnthropicException;
 use Anthropic\Core\Exceptions\APIStatusException;
 use Anthropic\Messages\Message as ApiMessage;
+use Anthropic\Messages\RawContentBlockDeltaEvent;
+use Anthropic\Messages\TextDelta;
+use Anthropic\Messages\ThinkingDelta;
 use App\Model\Entity\Conversation;
 use App\Model\Table\MessagesTable;
 use App\Service\Ai\Tool\ToolRegistry;
@@ -82,10 +85,16 @@ class AgentService
     /**
      * Answers one user question in a conversation.
      *
+     * Both endpoints use this same loop. With `$stream` the model call is streamed: text and
+     * thinking chunks reach the listener while Claude generates them, and the run stops as soon
+     * as the listener reports that the client is gone. A stopped run never stores an incomplete
+     * turn; the user turn is flagged as stopped (UI only).
+     *
      * @param \App\Model\Entity\Conversation $conversation Conversation (already authorized).
      * @param string $userText User question.
      * @param \Authorization\IdentityInterface $identity Logged-in user; every tool runs under its scope.
      * @param \App\Service\Ai\AgentEventListenerInterface $listener Progress events.
+     * @param bool $stream Stream the model calls (Part II) instead of waiting for each full response.
      * @return \App\Service\Ai\AgentRunResult
      */
     public function run(
@@ -93,11 +102,13 @@ class AgentService
         string $userText,
         IdentityInterface $identity,
         AgentEventListenerInterface $listener,
+        bool $stream = false,
     ): AgentRunResult {
         // The user turn is stored first, so the question stays visible even if the API fails.
         $userTurn = ['role' => 'user', 'content' => [['type' => 'text', 'text' => $userText]]];
         /** @see \App\Model\Table\MessagesTable::appendTurns() */
-        $this->messages->appendTurns($conversation->id, [$userTurn]);
+        [$userMessage] = $this->messages->appendTurns($conversation->id, [$userTurn]);
+        $listener->onConversation($conversation->id, $conversation->title);
 
         $history = $this->history($conversation->id);
         /** @see \App\Service\Ai\SystemPrompt::blocks() */
@@ -109,17 +120,24 @@ class AgentService
         $stopReason = null;
         $text = '';
         $notice = null;
+        $stopped = false;
+        $messageId = null;
+        $usage = ['input' => 0, 'output' => 0, 'cacheWrite' => 0, 'cacheRead' => 0];
+        $costUsd = 0.0;
 
         try {
             while (true) {
+                if ($listener->shouldStop()) {
+                    $stopped = true;
+                    break;
+                }
                 if ($iterations >= $this->maxIterations) {
                     $notice = self::NOTICE_ITERATION_CAP;
                     break;
                 }
                 $iterations++;
 
-                /** @see \App\Service\Ai\ClaudeGateway::createMessage() */
-                $response = $this->gateway->createMessage([
+                $params = [
                     'model' => $this->model,
                     'maxTokens' => $this->maxTokens,
                     'system' => $system,
@@ -127,15 +145,39 @@ class AgentService
                     'messages' => $history,
                     'thinking' => ['type' => 'adaptive', 'display' => 'summarized'],
                     'outputConfig' => ['effort' => $this->effort],
-                ]);
+                ];
+                if ($stream) {
+                    /** @see \App\Service\Ai\ClaudeGateway::streamMessage() */
+                    $response = $this->gateway->streamMessage(
+                        $params,
+                        fn(object $event) => $this->forwardDelta($event, $listener),
+                        fn(): bool => $listener->shouldStop(),
+                    );
+                    if ($response === null) {
+                        // Incomplete turn (no signature / partial tool JSON): never stored.
+                        $stopped = true;
+                        break;
+                    }
+                } else {
+                    /** @see \App\Service\Ai\ClaudeGateway::createMessage() */
+                    $response = $this->gateway->createMessage($params);
+                }
                 $stopReason = $response->stopReason;
                 $blocks = $this->toWire($response->content);
-                $this->emitContent($blocks, $listener);
+                if (!$stream) {
+                    $this->emitContent($blocks, $listener);
+                }
                 $assistantTurn = ['role' => 'assistant', 'content' => $blocks] + $this->usageData($response);
+                $usage['input'] += $assistantTurn['input_tokens'];
+                $usage['output'] += $assistantTurn['output_tokens'];
+                $usage['cacheWrite'] += $assistantTurn['cache_creation_input_tokens'];
+                $usage['cacheRead'] += $assistantTurn['cache_read_input_tokens'];
+                $costUsd += $assistantTurn['cost_usd'];
 
                 if ($stopReason !== 'tool_use') {
                     /** @see \App\Model\Table\MessagesTable::appendTurns() */
-                    $this->messages->appendTurns($conversation->id, [$assistantTurn]);
+                    [$assistantMessage] = $this->messages->appendTurns($conversation->id, [$assistantTurn]);
+                    $messageId = $assistantMessage->id;
                     $text = $this->text($blocks);
                     $notice = match ($stopReason) {
                         'end_turn' => null,
@@ -147,7 +189,13 @@ class AgentService
                 }
 
                 // Run every tool_use block; all results go back in ONE user message.
-                [$results, $toolCalls] = $this->runTools($blocks, $identity, $listener);
+                $ran = $this->runTools($blocks, $identity, $listener);
+                if ($ran === null) {
+                    // Stopped before every tool ran: a tool_use turn without all its results is never stored.
+                    $stopped = true;
+                    break;
+                }
+                [$results, $toolCalls] = $ran;
                 $assistantTurn['tool_calls'] = $toolCalls;
                 $resultTurn = ['role' => 'user', 'content' => $results];
 
@@ -165,10 +213,48 @@ class AgentService
             $listener->onError($notice);
         }
 
-        $result = new AgentRunResult($text, $stopReason, $notice, $iterations);
-        $listener->onDone(['stopReason' => $stopReason, 'iterations' => $iterations, 'notice' => $notice]);
+        if ($stopped) {
+            /** @see \App\Model\Table\MessagesTable::markStopped() */
+            $this->messages->markStopped($userMessage->id);
+            Log::info(sprintf(
+                'Conversation %d: run stopped by the client after %d model call(s).',
+                $conversation->id,
+                $iterations,
+            ));
 
-        return $result;
+            return new AgentRunResult($text, $stopReason, $notice, $iterations, true);
+        }
+
+        $listener->onDone([
+            'stopReason' => $stopReason,
+            'iterations' => $iterations,
+            'notice' => $notice,
+            'messageId' => $messageId,
+            'text' => $text,
+            'usage' => $usage,
+            'costUsd' => $costUsd,
+        ]);
+
+        return new AgentRunResult($text, $stopReason, $notice, $iterations);
+    }
+
+    /**
+     * Sends streamed text and thinking chunks to the listener (other events only build the message).
+     *
+     * @param object $event Raw stream event.
+     * @param \App\Service\Ai\AgentEventListenerInterface $listener Progress events.
+     * @return void
+     */
+    private function forwardDelta(object $event, AgentEventListenerInterface $listener): void
+    {
+        if (!$event instanceof RawContentBlockDeltaEvent) {
+            return;
+        }
+        if ($event->delta instanceof TextDelta) {
+            $listener->onText($event->delta->text);
+        } elseif ($event->delta instanceof ThinkingDelta) {
+            $listener->onThinking($event->delta->thinking);
+        }
     }
 
     /**
@@ -228,9 +314,10 @@ class AgentService
      * @param list<array<string, mixed>> $blocks Assistant content blocks.
      * @param \Authorization\IdentityInterface $identity Logged-in user.
      * @param \App\Service\Ai\AgentEventListenerInterface $listener Progress events.
-     * @return array{0: list<array<string, mixed>>, 1: list<array<string, mixed>>} tool_result blocks and tool_calls rows.
+     * @return array{0: list<array<string, mixed>>, 1: list<array<string, mixed>>}|null tool_result blocks and
+     *   tool_calls rows, or null when the listener asked to stop before every tool ran.
      */
-    private function runTools(array $blocks, IdentityInterface $identity, AgentEventListenerInterface $listener): array
+    private function runTools(array $blocks, IdentityInterface $identity, AgentEventListenerInterface $listener): ?array
     {
         $results = [];
         $toolCalls = [];
@@ -238,11 +325,14 @@ class AgentService
             if ($block['type'] !== 'tool_use') {
                 continue;
             }
+            if ($listener->shouldStop()) {
+                return null;
+            }
             $input = is_array($block['input']) ? $block['input'] : [];
             $listener->onToolStart($block['name'], $input);
             /** @see \App\Service\Ai\Tool\ToolRegistry::execute() */
             $result = $this->tools->execute($block['name'], $input, $identity);
-            $listener->onToolEnd($block['name'], $result->rowCount, $result->isError);
+            $listener->onToolEnd($block['name'], $result->rowCount, $result->truncated, $result->isError);
 
             $toolResult = [
                 'type' => 'tool_result',
@@ -272,7 +362,7 @@ class AgentService
      * Usage, model, stop reason and cost of one response, as message columns.
      *
      * @param \Anthropic\Messages\Message $response API response.
-     * @return array<string, mixed>
+     * @return array{stop_reason: string|null, model: string, input_tokens: int, output_tokens: int, cache_creation_input_tokens: int, cache_read_input_tokens: int, cost_usd: float}
      */
     private function usageData(ApiMessage $response): array
     {

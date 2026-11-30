@@ -140,7 +140,7 @@ class Application extends BaseApplication implements
             // Identify the user from the session (demo profile selector, no password).
             ->add(new AuthenticationMiddleware($this))
 
-            // Per-user rate limit on the chat message route (the one that calls the API).
+            // Per-user rate limit on the chat routes that call the API (message and stream).
             // Placed after authentication so the limit is keyed by identity, not by IP.
             ->add(new RateLimitFlashMiddleware(self::CHAT_RATE_LIMIT, self::CHAT_RATE_WINDOW))
             ->add(new RateLimitMiddleware([
@@ -152,7 +152,7 @@ class Application extends BaseApplication implements
                     $params = $request->getAttribute('params', []);
 
                     return ($params['controller'] ?? null) !== 'Conversations'
-                        || ($params['action'] ?? null) !== 'message';
+                        || !in_array($params['action'] ?? null, ['message', 'stream'], true);
                 },
             ]))
 

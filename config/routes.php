@@ -56,6 +56,8 @@ return function (RouteBuilder $routes): void {
             ->setMethods(['GET']);
         $builder->connect('/conversations/message', ['controller' => 'Conversations', 'action' => 'message'])
             ->setMethods(['POST']);
+        $builder->connect('/conversations/stream', ['controller' => 'Conversations', 'action' => 'stream'])
+            ->setMethods(['POST']);
         $builder->connect('/conversations/{id}', ['controller' => 'Conversations', 'action' => 'view'])
             ->setPatterns(['id' => '\\d+'])
             ->setPass(['id'])

@@ -44,7 +44,10 @@ class TranscriptBuilder
                     if ($current !== null) {
                         $exchanges[] = $this->finish($current);
                     }
-                    $current = $this->newExchange(implode("\n\n", array_column($question, 'text')));
+                    $current = $this->newExchange(
+                        implode("\n\n", array_column($question, 'text')),
+                        $message->stopped,
+                    );
                     continue;
                 }
                 if ($current !== null) {
@@ -70,12 +73,14 @@ class TranscriptBuilder
      * Empty exchange for a new user question.
      *
      * @param string $question User text.
+     * @param bool $stopped Whether the user stopped the streamed answer (UI-only flag).
      * @return array<string, mixed>
      */
-    private function newExchange(string $question): array
+    private function newExchange(string $question, bool $stopped): array
     {
         return [
             'question' => $question,
+            'stopped' => $stopped,
             'answerHtml' => null,
             'tools' => [],
             'calls' => [],
@@ -169,6 +174,8 @@ class TranscriptBuilder
         $stop = $exchange['lastStopReason'];
 
         $exchange['notice'] = match (true) {
+            // A stopped answer shows the "Stopped" note instead of the "no answer" notice.
+            $exchange['stopped'] && $exchange['answerHtml'] === null => null,
             $stop === 'max_tokens' => AgentService::NOTICE_MAX_TOKENS,
             $stop === 'refusal' => AgentService::NOTICE_REFUSAL,
             $exchange['answerHtml'] === null => sprintf(

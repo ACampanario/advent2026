@@ -12,7 +12,7 @@
     ['controller' => 'Conversations', 'action' => 'index'],
     ['class' => 'btn btn-primary w-100 mb-3'],
 ) ?>
-<div class="list-group">
+<div class="list-group" data-chat-sidebar="true">
     <?php foreach ($conversations as $item) : ?>
         <?php $active = $current !== null && $current->id === $item->id; ?>
         <a href="<?= $this->Url->build(['controller' => 'Conversations', 'action' => 'view', $item->id]) ?>"
@@ -27,5 +27,5 @@
     <?php endforeach; ?>
 </div>
 <?php if ($conversations->isEmpty()) : ?>
-    <p class="text-muted small mt-2"><?= __('No conversations yet.') ?></p>
+    <p class="text-muted small mt-2" data-chat-sidebar-empty="true"><?= __('No conversations yet.') ?></p>
 <?php endif; ?>

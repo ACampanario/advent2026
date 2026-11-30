@@ -9,13 +9,22 @@ namespace App\Service\Ai;
 interface AgentEventListenerInterface
 {
     /**
-     * @param string $text Summarized thinking.
+     * The conversation of this run (sent before the first model call).
+     *
+     * @param int $id Conversation id.
+     * @param string $title Conversation title.
+     * @return void
+     */
+    public function onConversation(int $id, string $title): void;
+
+    /**
+     * @param string $text Summarized thinking (a chunk while streaming).
      * @return void
      */
     public function onThinking(string $text): void;
 
     /**
-     * @param string $text Answer text.
+     * @param string $text Answer text (a chunk while streaming).
      * @return void
      */
     public function onText(string $text): void;
@@ -30,20 +39,30 @@ interface AgentEventListenerInterface
     /**
      * @param string $name Tool name.
      * @param int $rows Rows returned.
+     * @param bool $truncated Whether the rows were cut at the row cap.
      * @param bool $isError Whether the call failed.
      * @return void
      */
-    public function onToolEnd(string $name, int $rows, bool $isError): void;
+    public function onToolEnd(string $name, int $rows, bool $truncated, bool $isError): void;
 
     /**
-     * @param array<string, mixed> $summary Run summary.
+     * End of the whole agent run (not called when the run was stopped).
+     *
+     * @param array{stopReason: string|null, iterations: int, notice: string|null, messageId: int|null, text: string, usage: array{input: int, output: int, cacheWrite: int, cacheRead: int}, costUsd: float} $summary Run summary.
      * @return void
      */
     public function onDone(array $summary): void;
 
     /**
-     * @param string $message User-facing error message.
+     * @param string $message User-facing error message (with the technical detail).
      * @return void
      */
     public function onError(string $message): void;
+
+    /**
+     * Whether the run must stop now (the client is gone). Checked between stream events and tool calls.
+     *
+     * @return bool
+     */
+    public function shouldStop(): bool;
 }
